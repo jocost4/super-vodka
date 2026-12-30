@@ -938,6 +938,14 @@ pub(super) fn rule(c: &Container) -> Option<Rule> {
     rule_of(hash(c))
 }
 
+/// The other four of the sun's tiled shadow writers (`whole.rs`), under the same switch.
+const CASCADES_PAIRS: [u64; 4] = [
+    0xf133_e35e_fed2_a48a,
+    0x20b7_8ee1_2ecd_b57d,
+    0xce79_e9eb_a7ae_0348,
+    0xfa0b_d10a_35bf_ef3c,
+];
+
 fn rule_of(h: u64) -> Option<Rule> {
     // The native volume fallback exchanges both halves of the 8x8 group on Wave32.
     if h == SUBMERGED_VOLUME_COLUMNS && super::host_uses_wave32() && submerged_volume_columns_on() {
@@ -947,6 +955,9 @@ fn rule_of(h: u64) -> Option<Rule> {
         && !crate::paired_shadows()
     {
         return (h == 0x2620_6188_6907_2a85).then_some(Rule::WaveWide);
+    }
+    if CASCADES_PAIRS.contains(&h) && !crate::paired_shadows() {
+        return None;
     }
     WHOLE.iter().find(|e| e.0 == h).map(|e| e.1)
 }
@@ -1417,7 +1428,10 @@ mod tiled_shadow_tests {
             0x65de113e23fa4fdd, 0x466ec41d3f9d24c0, 0x56f3bf2d9388e5a7,
             0x240cb516c1af0bc3, 0xb4b0427232707598, 0xabd7a22106898c66,
             0xd7db57731ada919b, 0x804b342cb4b9d1e9, // existing MiscCB route
-            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127, // two #432 routes, paired by default
+            // the six #432 routes, paired by default
+            0x922e1d0ee1e19a85, 0xbe6ce5d849d51127,
+            0xf133e35efed2a48a, 0x20b78ee12ecdb57d,
+            0xce79e9eba7ae0348, 0xfa0bd10a35bfef3c,
         ];
         for h in paired {
             assert_eq!(super::rule_of(h), Some(super::Rule::LanePairs), "{h:016x}");
@@ -1428,9 +1442,8 @@ mod tiled_shadow_tests {
             Some(super::Rule::LanePairs),
             "constant-cost RT local shadow classifier paired by default"
         );
-        // The four other #432 routes, plus the translated fallback for plain Cascades.
-        for h in [0xf133e35efed2a48a, 0x20b78ee12ecdb57d, 0xce79e9eba7ae0348,
-                  0xfa0bd10a35bfef3c, 0x191ecaed66eea3b1] {
+        // The translated fallback for plain Cascades.
+        for h in [0x191ecaed66eea3b1] {
             assert_eq!(super::rule_of(h), None, "{h:016x}");
             assert!(stripped_gone_of(h), "missing guarded form: {h:016x}");
         }

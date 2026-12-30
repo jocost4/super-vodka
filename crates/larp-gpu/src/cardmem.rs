@@ -130,6 +130,25 @@ fn fg_headroom(generated: u32) -> u64 {
     }
 }
 
+// XeSS FG allocates far less resident VRAM than Streamline DLSS FG (~56 MB
+// observed for 2x on 1080p); reserving 384 MiB triggered 180 false FgReserve
+// pressure drops on 8 GB GPUs while 600-990 MB of VRAM remained free.
+fn xefg_headroom(generated: u32) -> u64 {
+    match generated {
+        0 => 0,
+        n => (128 + 32 * u64::from(n - 1)) << 20,
+    }
+}
+
+fn fg_headroom_for(dlss_generated: u32, xefg_generated: u32, override_bytes: Option<u64>) -> u64 {
+    let auto = fg_headroom(dlss_generated).max(xefg_headroom(xefg_generated));
+    if auto == 0 {
+        0
+    } else {
+        override_bytes.unwrap_or(auto)
+    }
+}
+
 /// Keep the larger of a thirty-second of the budget and [`MARGIN_LEAST`]
 /// (LarpCity PR #5691), plus any frame generation headroom.
 fn target_for(budget: u64, headroom: u64) -> u64 {
@@ -147,7 +166,16 @@ fn configured_fg_headroom() -> u64 {
     if let Some(generated) = TEST_GENERATED_EACH.get() {
         return fg_headroom(generated);
     }
-    fg_headroom(crate::dlssfg::generated_each().max(crate::xefg::reserved_generated_each()))
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let override_bytes = *OVERRIDE.get_or_init(|| {
+        std::env::var("LARP_FG_HEADROOM_MB")
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .map(|mib| mib.min(1024) << 20)
+    });
+    fg_headroom_for(crate::dlssfg::generated_each(), crate::xefg::reserved_generated_each(), override_bytes)
 }
 
 impl Figures {
@@ -1546,6 +1574,19 @@ mod tests {
                 assert_eq!(adaptive_drop(p.level, 3), near_drop);
             }
         }
+    }
+
+    #[test]
+    fn xefg_headroom_is_sized_separately_from_dlss_fg() {
+        assert_eq!(xefg_headroom(0), 0);
+        assert_eq!(xefg_headroom(1), 128 << 20);
+        assert_eq!(xefg_headroom(2), 160 << 20);
+        assert_eq!(fg_headroom_for(0, 0, None), 0);
+        assert_eq!(fg_headroom_for(0, 0, Some(64 << 20)), 0);
+        assert_eq!(fg_headroom_for(0, 1, None), 128 << 20);
+        assert_eq!(fg_headroom_for(1, 1, None), 384 << 20);
+        assert_eq!(fg_headroom_for(0, 1, Some(96 << 20)), 96 << 20);
+        assert_eq!(fg_headroom_for(1, 0, Some(256 << 20)), 256 << 20);
     }
 
     #[test]

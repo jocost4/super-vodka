@@ -36,6 +36,13 @@
     // (64 threads, two console lanes each). Reversed via LARP_PAIRED_SHADOWS=0.
     (0x922e1d0ee1e19a85, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCB
     (0xbe6ce5d849d51127, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCB
+    // The other four of the six. Split into halves of a console wave they took each half's own
+    // answer where the console asks the whole tile, and left 16x16 steps along the sun's shadows
+    // on NVIDIA (32 lanes). (Tequila 77e6d741)
+    (0xf133e35efed2a48a, Rule::LanePairs), // CS_ShadowRenderTiledCascadesAlphaCBPPPC
+    (0x20b78ee12ecdb57d, Rule::LanePairs), // CS_ShadowRenderTiledCascadesCBPPPC
+    (0xce79e9eba7ae0348, Rule::LanePairs), // CS_ShadowRenderTiledCascadesPPPC
+    (0xfa0bd10a35bfef3c, Rule::LanePairs), // CS_ShadowRenderTiledMiscAlphaPPPC
     // Compute 64x1x1 shaders that failed exact Wave32 with "a lane mask exchanged where not
     // every lane runs" and fell back to local_waves_any; verified offline to emit exact Wave32
     // via LanePairs (no extra group barriers).
