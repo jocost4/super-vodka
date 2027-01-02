@@ -61,6 +61,9 @@ mod watchdog_table;
 mod stream_speed;
 mod gi_seed;
 mod hair_sharp;
+mod sr_seed;
+mod distance_blur;
+mod colour_grading;
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
@@ -2648,6 +2651,9 @@ pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     stream_speed::install(blake3_hex, base);
     gi_seed::install(blake3_hex, base);
     hair_sharp::install(blake3_hex, base);
+    sr_seed::install(blake3_hex, base);
+    distance_blur::install(blake3_hex, base);
+    colour_grading::install(blake3_hex, base);
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");

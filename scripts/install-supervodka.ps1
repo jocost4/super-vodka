@@ -39,7 +39,7 @@ function Write-Banner {
     Write-Host ''
     Write-Host '=========================================================' -ForegroundColor Cyan
     Write-Host '   SuperVodka - Instalador Facil (NVIDIA RTX & AMD)      ' -ForegroundColor Cyan
-    Write-Host '   SuperVodka v0.9.3 (base VODKA v0.9.2, GPL-3.0-or-later)' -ForegroundColor DarkCyan
+    Write-Host '   SuperVodka v0.9.4 (base VODKA v0.9.2, GPL-3.0-or-later)' -ForegroundColor DarkCyan
     Write-Host '=========================================================' -ForegroundColor Cyan
     Write-Host ''
 }
@@ -424,7 +424,9 @@ if ($FrameGen -eq 'xess') {
     $lines.Add('set "LARP_XESS_FG=2"')
 }
 
-# Flags verificadas do SuperVodka v0.9.3
+# Flags verificadas do SuperVodka v0.9.4
+$lines.Add('set "LARP_QUEUE_COALESCE=1"')
+$lines.Add('set "LARP_DISTANCE_BLUR=0.35"')
 $lines.Add('set "LARP_ALIAS_SHARE=1"')
 $lines.Add('set "LARP_AUDIO_MMCSS=1"')
 $lines.Add('set "LARP_DSTORAGE_STORE_ZLIB=1"')

@@ -8,8 +8,40 @@
 //! no other cost of Ultra's, no code of the title's and no shader changed. The switches were
 //! found by Beer and came by way of larp-more-better and @freyandere (VODKA #5090).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 pub(super) const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
 pub(super) const TABLE: u32 = 0x06b4_d760;
+
+const SR_FRAME_BEGIN_RVA: usize = 0x22_AEE0;
+const SR_FRAME_BEGIN_GUARD: [u8; 11] = [
+    0x56, 0x53, 0x48, 0x83, 0xEC, 0x28, 0xE8, 0x75, 0xEC, 0xFF, 0xFF,
+];
+const SR_ACTIVE_CALL_RVA: usize = 0x22_AEE6;
+const SR_ACTIVE_CALL_BYTES: [u8; 5] = [0xE8, 0x75, 0xEC, 0xFF, 0xFF];
+const SR_ACTIVE_TARGET_RVA: usize = 0x22_9B60;
+const SR_SPATIAL_MODE_RVA: usize = 0x6B4_DF58;
+
+static SR_ACTIVE_ORIG: AtomicUsize = AtomicUsize::new(0);
+static SR_SPATIAL_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+extern "system" fn sr_frame_begin_clear_spatial() -> u8 {
+    let addr = SR_SPATIAL_ADDR.load(Ordering::Relaxed);
+    if addr != 0 {
+        // SAFETY: `SR_SPATIAL_ADDR` points to the title's opaque reflection
+        // spatial denoiser mode byte (`0x146B4DF58`), cleared each frame while
+        // full-res reflections are active so the render-size Upscale* +
+        // TemporalResolveOpaque path runs instead of the half-res 8x8 filter.
+        unsafe { (addr as *mut u8).write(0) };
+    }
+    let orig = SR_ACTIVE_ORIG.load(Ordering::Relaxed);
+    if orig == 0 {
+        return 0;
+    }
+    // SAFETY: `SR_ACTIVE_ORIG` points to the verified `0x140229B60` helper.
+    let f: extern "system" fn() -> u8 = unsafe { std::mem::transmute(orig) };
+    f()
+}
 const ROW: usize = 0x100;
 pub(super) const SIZE: usize = ROW * 4;
 const RANGES: [usize; 3] = [0x80, 0x90, 0xa0];
@@ -80,7 +112,38 @@ pub(super) unsafe fn full_reflections(hash: &str, base: usize) {
     // One level alone may change: each is whole by itself.
     // SAFETY: as above.
     match places.iter().try_for_each(|at| unsafe { larp_loader::patch(start + at, &HALF, &FULL) }) {
-        Ok(()) => tracing::info!("reflections: full detail at every quality level"),
+        Ok(()) => {
+            tracing::info!("reflections: full detail at every quality level");
+            // SAFETY: exact retail image mapped at `base`, no title threads running yet.
+            let guard_ok = unsafe {
+                std::slice::from_raw_parts(
+                    (base + SR_FRAME_BEGIN_RVA) as *const u8,
+                    SR_FRAME_BEGIN_GUARD.len(),
+                ) == SR_FRAME_BEGIN_GUARD
+            };
+            if guard_ok {
+                SR_ACTIVE_ORIG.store(base + SR_ACTIVE_TARGET_RVA, Ordering::Relaxed);
+                SR_SPATIAL_ADDR.store(base + SR_SPATIAL_MODE_RVA, Ordering::Relaxed);
+                match unsafe {
+                    larp_loader::call_site(
+                        base + SR_ACTIVE_CALL_RVA,
+                        &SR_ACTIVE_CALL_BYTES,
+                        sr_frame_begin_clear_spatial as *const () as usize,
+                    )
+                } {
+                    Ok(()) => tracing::info!(
+                        "reflections: cleared half-res spatial denoiser byte per frame at title+{SR_ACTIVE_CALL_RVA:#x}"
+                    ),
+                    Err(e) => tracing::warn!(
+                        "reflections: failed to hook pass_sr_frame_begin at title+{SR_ACTIVE_CALL_RVA:#x}: {e}"
+                    ),
+                }
+            } else {
+                tracing::warn!(
+                    "reflections: unexpected pass_sr_frame_begin guard at title+{SR_FRAME_BEGIN_RVA:#x}; spatial denoiser byte left unchanged"
+                );
+            }
+        }
         Err(e) => tracing::warn!("reflections: full detail not set at every level: {e}"),
     }
 }
@@ -107,6 +170,12 @@ mod tests {
         // The ranges repaired above are elsewhere, in either order.
         assert!(repair(&mut table));
         assert_eq!(half_grids(&table), Some([0x20, 0x120, 0x220]));
+    }
+
+    #[test]
+    fn sr_frame_begin_guard_matches_call_site_bytes() {
+        assert_eq!(SR_ACTIVE_CALL_RVA, SR_FRAME_BEGIN_RVA + 6);
+        assert_eq!(&SR_FRAME_BEGIN_GUARD[6..11], &SR_ACTIVE_CALL_BYTES);
     }
 
     fn fixture() -> [u8; SIZE] {

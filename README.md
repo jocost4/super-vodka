@@ -1,4 +1,4 @@
-# SuperVodka v0.9.3
+# SuperVodka v0.9.4
 
 **Fork otimizado do [VODKA v0.9.2](https://vodka.build/) (`larp`) para Windows x64 — compatível com NVIDIA RTX e AMD Radeon (RDNA 2/3/4).**
 
@@ -67,6 +67,14 @@ O motor detecta automaticamente `Vendor::Nvidia` ou `Vendor::Amd` (`Rdna2` / `Rd
 ---
 
 ## Novidades e otimizações do SuperVodka
+
+### Novidades da v0.9.4
+
+- **`LARP_SR_SEED_65K`** (ativo por padrão): amplia o wrap do RNG de reflexos de `64` para `65.536` frames em `pass_sr_frame_begin` (`title+0x22af90`), reduzindo flicker/cintilação periódica em pisos brilhantes e espelhos sem DLSS Ray Reconstruction.
+- **`LARP_DISTANCE_BLUR`:** escala apenas as duas taxas de difusão atmosférica (`+0xB5C`/`+0xB68`) do Scattering CB A (`title+0x545f66c`), deixando neblina, água e depth of field intactos (ex.: `0.35` no perfil recomendado, `0`/`off` desliga).
+- **`LARP_COLOUR_GRADING`:** toggle limpo (`0`/`off`) para desligar o colour grading do timecycle (tint/saturação, white balance/colour wheels e tint azul de visão noturna em `postfx_low_light_fill`) mantendo ACES tone mapping e modo foto.
+- **Correção do denoiser espacial em reflexos full-res (`LARP_FULL_REFLECTIONS=1`):** zera `0x146B4DF58` a cada frame em `pass_sr_frame_begin` para usar o caminho `Upscale*` + `TemporalResolveOpaque` de tamanho cheio em vez do filtro espacial `8×8` de meia resolução.
+- **`LARP_QUEUE_COALESCE=1` e `texture_sharpness = sharp`:** agrupamento seguro de submissões na fila (padrão no launcher) e nitidez de textura `sharp` recomendada em `settings.ini`.
 
 ### Novidades da v0.9.3
 
