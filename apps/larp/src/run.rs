@@ -131,6 +131,7 @@ pub fn run(
     let images = cfg.cache_subdir("images")?;
     let shaders = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_shader_cache(shaders.clone());
+    larp_hle::modules::audio::use_pcm_cache(shaders.with_file_name("xma-pcm"));
     crate::translate::install_startup_journal(shaders, crate::BUILD_ID);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;

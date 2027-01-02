@@ -115,6 +115,25 @@ pub fn upscaler_lod_bias() -> f32 {
     lod_bias_for_ratio(render_ratio())
 }
 
+fn stream_reach_inv_for_ratio(ratio: Option<f32>) -> f32 {
+    ratio.map_or(1.0, |r| {
+        if r.is_finite() && r > 0.0 {
+            let clamped = r.clamp(0.5, 1.0);
+            clamped * clamped
+        } else {
+            1.0
+        }
+    })
+}
+
+/// Inverse squared-distance multiplier `clamp(render / display, 0.5, 1.0)^2`
+/// matching `2^(2 * log2(render / display))` without transcendental calls.
+/// Keeps streamed texture mips loaded at the distance an upscaler's negative
+/// LOD bias samples them (up to 2x linear reach / 4x d^2; 1.0 when inactive).
+pub fn upscaler_stream_reach_inv() -> f32 {
+    stream_reach_inv_for_ratio(render_ratio())
+}
+
 fn describe(mode: Mode) -> String {
     match mode {
         Mode::Off => "off, the title's own bias".into(),
@@ -496,5 +515,18 @@ mod tests {
         assert_eq!(lod_bias_for_ratio(Some(0.0)), 0.0);
         assert_eq!(lod_bias_for_ratio(Some(-1.0)), 0.0);
         assert_eq!(lod_bias_for_ratio(Some(f32::NAN)), 0.0);
+    }
+
+    #[test]
+    fn stream_reach_inv_for_ratio_squares_clamped_ratio() {
+        assert_eq!(stream_reach_inv_for_ratio(None), 1.0);
+        assert_eq!(stream_reach_inv_for_ratio(Some(1.0)), 1.0);
+        assert_eq!(stream_reach_inv_for_ratio(Some(1.5)), 1.0);
+        assert!((stream_reach_inv_for_ratio(Some(2.0 / 3.0)) - (4.0 / 9.0)).abs() < 1e-6);
+        assert_eq!(stream_reach_inv_for_ratio(Some(0.5)), 0.25);
+        assert_eq!(stream_reach_inv_for_ratio(Some(1.0 / 3.0)), 0.25);
+        assert_eq!(stream_reach_inv_for_ratio(Some(0.0)), 1.0);
+        assert_eq!(stream_reach_inv_for_ratio(Some(-0.5)), 1.0);
+        assert_eq!(stream_reach_inv_for_ratio(Some(f32::NAN)), 1.0);
     }
 }

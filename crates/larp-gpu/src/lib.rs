@@ -62,7 +62,7 @@ pub mod framewarp;
 pub mod rr;
 pub mod rrraw;
 pub(crate) mod mip_bias;
-pub use mip_bias::upscaler_lod_bias;
+pub use mip_bias::{upscaler_lod_bias, upscaler_stream_reach_inv};
 pub mod ffx;
 pub mod fsr;
 pub mod xess;

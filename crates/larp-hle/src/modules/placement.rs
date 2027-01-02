@@ -299,7 +299,8 @@ fn mode() -> Mode {
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if let Some(mask) = bound_to() {
+    let p = placement();
+    if let Some(mask) = p.bound {
         larp_gpu::set_frame_threads(mask.count_ones() as usize);
         larp_gpu::on_frame_thread(frame_thread);
         if background_ecores_mask().is_some() {
@@ -307,7 +308,47 @@ pub fn start() {
         }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
+    } else if smt_split_active_for(mode(), smt_split_enabled(), p) {
+        larp_gpu::on_frame_thread(frame_thread);
+        #[cfg(feature = "diagnostics")]
+        larp_gpu::on_report(report);
     }
+}
+
+fn parse_smt_split(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn smt_split_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_smt_split(std::env::var("LARP_SMT_SPLIT").ok().as_deref()))
+}
+
+fn mask_to_cpus(mut mask: u64) -> ([u8; 64], u8) {
+    let mut cpus = [0u8; 64];
+    let mut len = 0u8;
+    while mask != 0 {
+        cpus[usize::from(len)] = mask.trailing_zeros() as u8;
+        len += 1;
+        mask &= mask - 1;
+    }
+    (cpus, len)
+}
+
+static IDEAL_PRIMARY_NEXT: AtomicUsize = AtomicUsize::new(0);
+static IDEAL_SECONDARY_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn set_ideal_from(thread: *mut c_void, cpus: &[u8; 64], len: u8, counter: &AtomicUsize) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let cpu = cpus[counter.fetch_add(1, Relaxed) % usize::from(len)];
+    let ideal = ProcessorNumber { group: 0, number: cpu, reserved: 0 };
+    let set = host!("kernel32.dll", "SetThreadIdealProcessorEx": extern "system" fn(*mut c_void, *const ProcessorNumber, *mut ProcessorNumber) -> i32);
+    set(thread, &ideal, std::ptr::null_mut()) != 0
 }
 
 static BACKGROUND_MASK: AtomicU64 = AtomicU64::new(0);
@@ -370,11 +411,44 @@ pub(crate) fn bind_background_ecores(ecores_only: bool) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Placement {
     bound: Option<usize>,
     primary: Option<usize>,
+    secondary: Option<usize>,
     physical: usize,
+    primary_cpus: [u8; 64],
+    primary_len: u8,
+    secondary_cpus: [u8; 64],
+    secondary_len: u8,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            bound: None,
+            primary: None,
+            secondary: None,
+            physical: 0,
+            primary_cpus: [0; 64],
+            primary_len: 0,
+            secondary_cpus: [0; 64],
+            secondary_len: 0,
+        }
+    }
+}
+
+fn smt_split_active_for(mode: Mode, enabled: bool, p: Placement) -> bool {
+    mode == Mode::Fast
+        && enabled
+        && p.bound.is_none()
+        && p.primary_len >= 4
+        && p.secondary_len >= 4
+        && p.secondary.is_some()
+}
+
+fn smt_split_active() -> bool {
+    smt_split_active_for(mode(), smt_split_enabled(), placement())
 }
 
 fn placement() -> Placement {
@@ -408,6 +482,9 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
         let available = siblings & frame;
         all | (available & available.wrapping_neg())
     });
+    let secondary_mask = frame & !primary;
+    let (primary_cpus, primary_len) = mask_to_cpus(primary);
+    let (secondary_cpus, secondary_len) = mask_to_cpus(secondary_mask);
     let restrict = |mask: u64| (mask != 0 && mask != allowed).then_some(mask as usize);
     let bound = match mode {
         Mode::Fast => restrict(frame),
@@ -417,7 +494,12 @@ fn select_cores(cores: &[(u8, u64)], allowed: u64, preferred: u64, fast: u64, mo
     Placement {
         bound,
         primary: restrict(primary),
+        secondary: restrict(secondary_mask),
         physical: primary.count_ones() as usize,
+        primary_cpus,
+        primary_len,
+        secondary_cpus,
+        secondary_len,
     }
 }
 
@@ -444,10 +526,18 @@ fn chosen() -> Placement {
     let physical = selected.physical;
     let Some(wanted) = selected.bound else {
         larp_gpu::list::set_stream_topology(physical, 0);
-        tracing::info!(
-            processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
-        );
+        if smt_split_active_for(mode(), smt_split_enabled(), selected) {
+            tracing::info!(
+                primary = listed(selected.primary.unwrap_or(0) as u64),
+                secondary = listed(selected.secondary.unwrap_or(0) as u64),
+                "thread placement: homogeneous SMT split active; title ideal on primary cores, layer frame threads on SMT siblings, background offload free across all CPUs (LARP_SMT_SPLIT=1)"
+            );
+        } else {
+            tracing::info!(
+                processors = listed(allowed as u64),
+                "thread placement: the host's cores are all alike to the process; nothing is bound"
+            );
+        }
         return selected;
     };
     BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
@@ -472,20 +562,43 @@ enum Side {
 /// the host refused.
 static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Binds `thread` to [`bound_to`]'s processors, if any.
+fn ideal_pool_for_side(side: Side, p: &Placement) -> (&[u8; 64], u8, &'static AtomicUsize) {
+    match side {
+        Side::Title => (&p.primary_cpus, p.primary_len, &IDEAL_PRIMARY_NEXT),
+        Side::Layer => (&p.secondary_cpus, p.secondary_len, &IDEAL_SECONDARY_NEXT),
+    }
+}
+
+/// Binds `thread` to [`bound_to`]'s processors, if any, or steers title threads
+/// to primary physical cores and layer frame threads to SMT siblings via O(1)
+/// ideal-processor round-robin under SMT split.
 fn bind(thread: *mut c_void, side: Side) {
-    let Some(mask) = bound_to() else { return };
-    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
-    if set(thread, mask) == 0 {
-        if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
-            tracing::warn!(
-                error = %std::io::Error::last_os_error(),
-                "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
-            );
+    if let Some(mask) = bound_to() {
+        let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+        if set(thread, mask) == 0 {
+            if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+                tracing::warn!(
+                    error = %std::io::Error::last_os_error(),
+                    "thread placement: the host refused to bind a thread; it runs on all of the process's processors"
+                );
+            }
+            return;
         }
+        BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
         return;
     }
-    BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+    if smt_split_active() {
+        let p = placement();
+        let (cpus, len, counter) = ideal_pool_for_side(side, &p);
+        if set_ideal_from(thread, cpus, len, counter) {
+            BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
+        } else if BOUND_THREADS[2].fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                "thread placement: the host refused to set a thread's ideal processor"
+            );
+        }
+    }
 }
 
 fn current_thread() -> *mut c_void {
@@ -496,6 +609,7 @@ fn current_thread() -> *mut c_void {
 enum AudioCores {
     Fast,
     Primary,
+    Smt,
     All,
 }
 
@@ -503,6 +617,7 @@ impl AudioCores {
     fn parse(value: Option<&str>) -> Self {
         match value.map(str::trim) {
             Some("primary") => Self::Primary,
+            Some("smt") => Self::Smt,
             Some("all") => Self::All,
             _ => Self::Fast,
         }
@@ -517,6 +632,7 @@ impl AudioCores {
         match self {
             Self::Fast => selected.bound,
             Self::Primary => selected.primary.or(selected.bound),
+            Self::Smt => selected.secondary.or(selected.bound),
             Self::All => None,
         }
     }
@@ -527,11 +643,14 @@ impl AudioCores {
 }
 
 fn bind_audio(thread: *mut c_void, policy: AudioCores) {
-    if let Some(mask) = policy.mask(placement()) {
+    let p = placement();
+    if let Some(mask) = policy.mask(p) {
         // SAFETY: a host thread handle and a subset of the process mask.
         if unsafe { windows_sys::Win32::System::Threading::SetThreadAffinityMask(thread, mask) } == 0 {
             tracing::debug!("audio: host declined thread affinity");
         }
+    } else if policy == AudioCores::Fast && smt_split_active_for(mode(), smt_split_enabled(), p) {
+        set_ideal_from(thread, &p.secondary_cpus, p.secondary_len, &IDEAL_SECONDARY_NEXT);
     }
 }
 
@@ -765,7 +884,7 @@ pub extern "system" fn CreateThread(
     } else {
         (start, parameter, None)
     };
-    let bind_before_start = bound_to().is_some();
+    let bind_before_start = bound_to().is_some() || smt_split_active();
     let track = priority_boost() == PriorityBoost::Title;
     let host_flags = if bind_before_start || track { flags | CREATE_SUSPENDED } else { flags };
     let thread = create(attributes, stack, start, parameter, host_flags, id);
@@ -2002,5 +2121,36 @@ pub(crate) mod tests {
             assert_eq!(resumed, 1);
             assert_eq!(waited, WAIT_OBJECT_0);
         }
+    }
+
+    #[test]
+    fn parse_smt_split_defaults_on_and_honors_opt_out() {
+        for raw in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(super::parse_smt_split(raw), "expected enabled for {raw:?}");
+        }
+        for raw in [Some("0"), Some("off"), Some("OFF"), Some(" false "), Some("No")] {
+            assert!(!super::parse_smt_split(raw), "expected disabled for {raw:?}");
+        }
+    }
+
+    #[test]
+    fn homogeneous_smt_6c12t_splits_primary_and_secondary_cpus() {
+        let cores = [(0, 0x3), (0, 0xC), (0, 0x30), (0, 0xC0), (0, 0x300), (0, 0xC00)];
+        let selected = select_cores(&cores, 0xFFF, 0xFFF, 0xFFF, Mode::Fast);
+        assert_eq!(selected.bound, None);
+        assert_eq!(selected.primary, Some(0x555));
+        assert_eq!(selected.secondary, Some(0xAAA));
+        assert_eq!(selected.physical, 6);
+        assert_eq!(&selected.primary_cpus[..6], &[0, 2, 4, 6, 8, 10]);
+        assert_eq!(&selected.secondary_cpus[..6], &[1, 3, 5, 7, 9, 11]);
+        let (title_cpus, title_len, _) = super::ideal_pool_for_side(super::Side::Title, &selected);
+        let (layer_cpus, layer_len, _) = super::ideal_pool_for_side(super::Side::Layer, &selected);
+        assert_eq!(&title_cpus[..usize::from(title_len)], &[0, 2, 4, 6, 8, 10]);
+        assert_eq!(&layer_cpus[..usize::from(layer_len)], &[1, 3, 5, 7, 9, 11]);
+        assert!(super::smt_split_active_for(Mode::Fast, true, selected));
+        assert!(!super::smt_split_active_for(Mode::Fast, false, selected));
+        assert!(!super::smt_split_active_for(Mode::Primary, true, selected));
+        assert_eq!(AudioCores::parse(Some("smt")), AudioCores::Smt);
+        assert_eq!(AudioCores::Smt.mask(selected), Some(0xAAA));
     }
 }

@@ -551,14 +551,15 @@ impl Pending {
         if self.made.get().is_some() {
             return;
         }
+        let evictable = !self.computes() && !self.lasting() && !self.culls();
         let build = || match &self.base {
             _ if self.shaders.iter().any(|shader| left_out_on_amd(&shader.hash)) => {
                 tracing::info!(pipeline = %self.key, "skipping AMD glass prepass (LARP_AMD_GLASS_PREPASS=1 forces compilation)");
                 None
             }
-            None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
+            None => HostPipeline::new(&self.shaders, self.graphics.as_ref(), false, evictable),
             Some(base) => {
-                let made = HostPipeline::new(&self.shaders, base.graphics.as_deref(), true);
+                let made = HostPipeline::new(&self.shaders, base.graphics.as_ref(), true, evictable);
                 if let Some(p) = &made {
                     tracing::debug!(shaders = ?self.shaders, pixel_stage_added = p.quad_stage, "quad mask variant: made");
                     #[cfg(feature = "diagnostics")]
@@ -682,6 +683,9 @@ impl Pending {
             // that increments `DONE_WAITERS` before re-checking `self.made.get()`
             // can never miss a wakeup.
             std::sync::atomic::fence(Ordering::SeqCst);
+            if evictable {
+                super::evict::maybe_evict(crate::frame::current());
+            }
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
@@ -1082,6 +1086,7 @@ fn first_ready(p: &Arc<Pending>) -> Option<&Option<HostPipeline>> {
     }
     start(p, REQUESTED);
     wait_until_ready(p, frame);
+    super::evict::maybe_evict(frame);
     let result = p.made.get();
     #[cfg(feature = "replay")]
     if result.is_none() && crate::capture::folder().is_some() {
@@ -1262,13 +1267,22 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
     }
     let started = Instant::now();
     let startup = recovering_preloads();
-    let made_here_flag = (startup || !drivercache::adaptive() || drivercache::warm_mapped()) && claim(p);
+    let fast_cap = can_fast_skip(startup, p.culls(), p.lasting(), p.computes(), pipeline_wait_ms());
+    let made_here_flag = fast_cap.is_none()
+        && (startup || !drivercache::adaptive() || drivercache::warm_mapped())
+        && claim(p);
     if made_here_flag {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineMake, frame);
         make_here(p);
     } else if p.made.get().is_none() {
         let _noted = crate::stall::doing(crate::stall::Doing::PipelineWait, frame);
-        wait_for_worker(p, frame, started, worker_wait_limit(p, startup));
+        wait_for_worker(
+            p,
+            frame,
+            started,
+            fast_cap.or_else(|| worker_wait_limit(p, startup)),
+            fast_cap.is_some(),
+        );
     }
     let waited = started.elapsed();
     crate::host::note_hitch_us(crate::host::HITCH_PSO_WAIT, waited.as_micros() as u64);
@@ -1338,6 +1352,45 @@ fn warning_due(elapsed: Duration, next: &mut Duration) -> bool {
     true
 }
 
+fn parse_pipeline_wait_ms(raw: Option<&str>) -> Option<Duration> {
+    let ms = raw?.trim().parse::<u64>().ok()?;
+    (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+fn pipeline_wait_ms() -> Option<Duration> {
+    static LIMIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = parse_pipeline_wait_ms(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
+        if let Some(d) = limit {
+            tracing::info!(
+                ms = d.as_millis() as u64,
+                "pipelines: skipping unmade non-cull graphics draws after wait cap (LARP_PIPELINE_WAIT_MS)"
+            );
+        }
+        limit
+    })
+}
+
+fn parse_pso_replay_cap(raw: Option<&str>) -> Option<usize> {
+    let n = raw?.trim().parse::<usize>().ok()?;
+    (n > 0).then_some(n)
+}
+
+fn pso_replay_cap() -> Option<usize> {
+    static CAP: OnceLock<Option<usize>> = OnceLock::new();
+    *CAP.get_or_init(|| parse_pso_replay_cap(std::env::var("LARP_PSO_REPLAY_CAP").ok().as_deref()))
+}
+
+fn can_fast_skip(
+    startup: bool,
+    culls: bool,
+    lasting: bool,
+    computes: bool,
+    cap: Option<Duration>,
+) -> Option<Duration> {
+    (!startup && !culls && !lasting && !computes).then_some(cap).flatten()
+}
+
 fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     // Missing a cull leaves indirect draws reading another frame's counts.
     if startup || p.culls() {
@@ -1346,16 +1399,16 @@ fn worker_wait_limit(p: &Pending, startup: bool) -> Option<Duration> {
     Some(Duration::from_secs(if p.lasting() { 10 } else { 4 }))
 }
 
-fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>) {
+fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Duration>, fast_skip: bool) {
     let _waiter = DoneWaiter::enter();
     let (lock, done) = &DONE;
     let mut said = FIRST_WARNING;
     while p.made.get().is_none() {
         let elapsed = started.elapsed();
-        if elapsed >= Duration::from_secs(1) {
+        if !fast_skip && elapsed >= Duration::from_secs(1) {
             drivercache::long_wait();
         }
-        if warning_due(elapsed, &mut said) {
+        if !fast_skip && warning_due(elapsed, &mut said) {
             let (working_set_mb, private_mb) = process_memory_mb();
             tracing::warn!(
                 s = elapsed.as_secs(), key = %p.key(), frame, working_set_mb, private_mb,
@@ -1364,7 +1417,7 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
             );
         }
         if limit.is_some_and(|max| elapsed >= max) {
-            if p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
+            if !fast_skip && p.made.get().is_none() && !p.slow.swap(true, Ordering::Relaxed) {
                 tracing::warn!(
                     key = %p.key(), frame, s = elapsed.as_secs(), lasting = p.lasting(),
                     "pipeline: world wait expired, dropping work until ready; hair or lighting may stay incorrect"
@@ -1376,7 +1429,7 @@ fn wait_for_worker(p: &Pending, frame: u64, started: Instant, limit: Option<Dura
         // Keep diagnostics and priority donation outside the completion
         // lock. Recheck publication under it before going to sleep.
         let held = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.made.get().is_some() || (limit.is_some() && p.slow.load(Ordering::Relaxed)) {
+        if p.made.get().is_some() || (!fast_skip && limit.is_some() && p.slow.load(Ordering::Relaxed)) {
             break;
         }
         let mut delay = Duration::from_secs(1);
@@ -2020,6 +2073,39 @@ fn select_lazy(
     });
 }
 
+fn cap_lazy_replay_by<T>(items: &mut Vec<T>, cap: Option<usize>, mut priority: impl FnMut(&T) -> bool) -> usize {
+    let before = items.len();
+    let Some(cap) = cap else { return before };
+    if before <= cap {
+        return before;
+    }
+    let mut write = 0usize;
+    for read in 0..items.len() {
+        if priority(&items[read]) {
+            items.swap(write, read);
+            write += 1;
+        }
+    }
+    items.truncate(cap);
+    before
+}
+
+fn cap_lazy_replay(list: &mut Vec<super::created::Listed>, quads: Option<&HashSet<String>>, cap: Option<usize>) {
+    let before = cap_lazy_replay_by(list, cap, |record| {
+        quads.is_some_and(|q| q.contains(&record.key()))
+    });
+    if let Some(cap) = cap
+        && before > list.len()
+    {
+        tracing::info!(
+            before,
+            after = list.len(),
+            cap,
+            "pipelines: capped lazy drawn replay (LARP_PSO_REPLAY_CAP)"
+        );
+    }
+}
+
 /// Queues the pipelines the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first
@@ -2070,6 +2156,7 @@ fn listed(lazy: bool, replay_drawn: bool, plan: Predictions, baseline: ProgressC
         let mut containers = if lazy {
             let history = replay_drawn.then_some((drawn_keys, with_variant));
             select_lazy(&mut list, history, &siblings, predict && plan.cuts);
+            cap_lazy_replay(&mut list, history.map(|(_, q)| q), pso_replay_cap());
             let hashes = list.iter().flat_map(|record| record.shaders.iter().map(|(_, h)| h.as_str())).collect();
             super::created::selected_containers(&hashes)
         } else {
@@ -4436,7 +4523,7 @@ mod tests {
         assert_eq!(worker_wait_limit(&p, false), Some(Duration::from_secs(4)));
         let bound = Duration::from_millis(50);
         let started = Instant::now();
-        wait_for_worker(&p, 42, started, Some(bound));
+        wait_for_worker(&p, 42, started, Some(bound), false);
         assert!(started.elapsed() >= bound);
         assert!(p.slow.load(Ordering::Relaxed));
         assert!(p.made.get().is_none());
@@ -4449,7 +4536,7 @@ mod tests {
 
         let compute = Pending::new(vec![test_shader("compute", "0123456789abcdef")], None);
         assert_eq!(worker_wait_limit(&compute, false), Some(Duration::from_secs(10)));
-        wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO));
+        wait_for_worker(&compute, 44, Instant::now(), Some(Duration::ZERO), false);
         assert!(compute.slow.load(Ordering::Relaxed));
     }
 
@@ -4475,7 +4562,7 @@ mod tests {
                 let waiter = scope.spawn(|| {
                     let now = Instant::now();
                     let started = now.checked_sub(Duration::from_secs(11)).unwrap_or(now);
-                    wait_for_worker(&p, 7, started, limit);
+                    wait_for_worker(&p, 7, started, limit, false);
                 });
                 std::thread::sleep(Duration::from_millis(50));
                 notify_done();
@@ -6330,5 +6417,37 @@ mod tests {
         assert!(!headroom_allows_preload(Some((3 * GIB, 8 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(!headroom_allows_preload(Some((8 * GIB, 3 * GIB)), PRELOAD_UNSEEN_FLOOR_BYTES));
         assert!(headroom_allows_preload(None, PRELOAD_UNSEEN_FLOOR_BYTES));
+    }
+
+    #[test]
+    fn pipeline_wait_cap_and_lazy_replay_cap_behave_as_specified() {
+        assert_eq!(parse_pipeline_wait_ms(None), None);
+        assert_eq!(parse_pipeline_wait_ms(Some("0")), None);
+        assert_eq!(parse_pipeline_wait_ms(Some(" 5 ")), Some(Duration::from_millis(5)));
+        assert_eq!(parse_pipeline_wait_ms(Some("abc")), None);
+
+        assert_eq!(parse_pso_replay_cap(None), None);
+        assert_eq!(parse_pso_replay_cap(Some("0")), None);
+        assert_eq!(parse_pso_replay_cap(Some(" 6000 ")), Some(6000));
+        assert_eq!(parse_pso_replay_cap(Some("bad")), None);
+
+        let cap = Some(Duration::from_millis(5));
+        assert_eq!(can_fast_skip(false, false, false, false, cap), cap);
+        assert_eq!(can_fast_skip(true, false, false, false, cap), None);
+        assert_eq!(can_fast_skip(false, true, false, false, cap), None);
+        assert_eq!(can_fast_skip(false, false, true, false, cap), None);
+        assert_eq!(can_fast_skip(false, false, false, true, cap), None);
+        assert_eq!(can_fast_skip(false, false, false, false, None), None);
+
+        let p = Pending::new(vec![test_shader("pixel", "0123456789abcdef")], None);
+        let started = Instant::now();
+        wait_for_worker(&p, 99, started, Some(Duration::from_millis(10)), true);
+        assert!(!p.slow.load(Ordering::Relaxed));
+
+        let mut items = vec![(1, false), (2, true), (3, false), (4, true), (5, false)];
+        let before = cap_lazy_replay_by(&mut items, Some(3), |&(_, q)| q);
+        assert_eq!(before, 5);
+        assert_eq!(items.len(), 3);
+        assert!(items[0].1 && items[1].1);
     }
 }

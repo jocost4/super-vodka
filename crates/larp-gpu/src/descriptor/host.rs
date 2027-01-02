@@ -776,6 +776,10 @@ pub(crate) static DEVICE_WRITES: [std::sync::atomic::AtomicU64; 2] =
 /// computed sampler index to.
 const SAMPLERS: u32 = 2048;
 
+fn is_contiguous_run(slots: &[u32]) -> bool {
+    !slots.is_empty() && slots.windows(2).all(|w| w[0].checked_add(1) == Some(w[1]))
+}
+
 impl HostHeap {
     pub(crate) fn new(sampler: bool, count: u32) -> Option<Self> {
         let host = host()?;
@@ -2723,6 +2727,25 @@ impl HostHeap {
             let (shape, shift) = shifts.map_or((0, 0), |s| s.slot_meta(from));
             write_shift(shifts, first, u32::from(shift));
             write_slot_shape(shifts, first, shape);
+            return;
+        }
+        if from_slots.len() > 64 && is_contiguous_run(from_slots) {
+            for (k, &from) in from_slots.iter().enumerate() {
+                let to = first + k as u32;
+                let (shape, shift) = shifts.map_or((0, 0), |s| s.slot_meta(from));
+                write_shift(shifts, to, u32::from(shift));
+                write_slot_shape(shifts, to, shape);
+            }
+            // SAFETY: `from_slots` is verified contiguous in the CPU-only shadow heap
+            // and `self.cpu(first)` is a disjoint dynamic run in the shader-visible heap.
+            unsafe {
+                host.device.CopyDescriptorsSimple(
+                    from_slots.len() as u32,
+                    self.cpu(first),
+                    shadow.at(from_slots[0]),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
             return;
         }
         let mut src_handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 64];
@@ -7030,5 +7053,15 @@ mod tests {
         assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
         assert!(changed.is_empty());
         assert!(drain_buffer_changes(&changed).is_empty());
+    }
+
+    #[test]
+    fn contiguous_run_detection_handles_edges_and_overflow() {
+        assert!(!super::is_contiguous_run(&[]));
+        assert!(super::is_contiguous_run(&[7]));
+        let run128: Vec<u32> = (100..228).collect();
+        assert!(super::is_contiguous_run(&run128));
+        assert!(!super::is_contiguous_run(&[1, 2, 4]));
+        assert!(!super::is_contiguous_run(&[u32::MAX, 0]));
     }
 }

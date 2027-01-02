@@ -18,8 +18,14 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
-use super::{Shader, Translated};
+use super::{Shader, Translated, evict};
 use super::inline_v2::diagnostics as tracing;
+
+static NEXT_PSO_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_pso_id() -> u64 {
+    NEXT_PSO_ID.fetch_add(1, Relaxed)
+}
 
 pub(crate) use super::make::{QuadVariant, quad_variant};
 
@@ -1114,10 +1120,13 @@ pub(crate) struct BuiltPipeline {
     pub(crate) compute: bool,
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
-    pub(crate) pso: ID3D12PipelineState,
+    /// Stable process-local ID for this pipeline (survives Clock eviction/reload).
+    pub(crate) pso_id: u64,
+    /// Resident driver PSO handle (pinned for compute/cull/bake; Clock-evictable otherwise).
+    pub(crate) resident: Arc<evict::ResidentPso>,
+    /// Reload recipe for evicted cold graphics/mesh PSOs.
+    reloader: Option<Box<evict::PsoReloader>>,
     pub(crate) root: ID3D12RootSignature,
-    /// Pre-cast `IUnknown` handles so `State::bind` skips COM `QueryInterface` per switch (`larpcity/larp#4234`).
-    pub(crate) pso_unk: Option<windows::core::IUnknown>,
     pub(crate) root_unk: Option<windows::core::IUnknown>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -1545,7 +1554,12 @@ impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
-    pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
+    pub(crate) fn new(
+        shaders: &[Arc<Shader>],
+        g: Option<&Arc<GraphicsState>>,
+        quad: bool,
+        evictable: bool,
+    ) -> Option<HostPipeline> {
         let reason = lean_for(shaders, lean_shader_list());
         if reason == Some(Lean::SunTile) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
@@ -1567,14 +1581,14 @@ impl HostPipeline {
         // Either reason keeps the whole pipeline on unpromoted, uninlined stages.
         let guarded = reason.is_some();
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
-        let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
+        let build = || BuiltPipeline::build(shaders, g, quad, false, lean, evictable);
         let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
             && (super::inline_cs::enabled() || super::inline_v2::compute())
             && cs.translated().is_some_and(|t| !t.host.has_promotions() && t.plan().inline.is_some()));
         let candidate = if !guarded && !quad && super::inline_v2::graphics()
             && g.is_some_and(|g| g.topology.0 != RECTANGLES)
         {
-            super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, false, false, lean))
+            super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, false, false, lean, evictable))
         } else { None };
         let built = match candidate {
             Some(p) => p,
@@ -1609,11 +1623,195 @@ impl HostPipeline {
     }
 }
 
-impl HostPipeline {
-    /// The pipeline a dispatch under `token` runs: the raw form while the frame is raw.
+/// Resolved PSO returned by [`HostPipeline::bound_pso`], keeping evicted
+/// graphics PSOs alive for the duration of the bind call.
+pub(crate) enum BoundPso<'a> {
+    Raw(&'a ID3D12PipelineState),
+    Resident(Arc<evict::PsoHandle>),
+}
+
+impl BoundPso<'_> {
     #[inline]
-    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> &ID3D12PipelineState {
-        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or(&self.pso)
+    pub(crate) fn pso(&self) -> &ID3D12PipelineState {
+        match self {
+            Self::Raw(pso) => pso,
+            Self::Resident(h) => &h.pso,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn raw(&self) -> usize {
+        match self {
+            Self::Raw(pso) => pso.as_raw() as usize,
+            Self::Resident(h) => h.raw,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn unk(&self) -> Option<&windows::core::IUnknown> {
+        match self {
+            Self::Raw(_) => None,
+            Self::Resident(h) => h.unk.as_ref(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_raw(&self) -> bool {
+        matches!(self, Self::Raw(_))
+    }
+}
+
+impl HostPipeline {
+    /// The currently resident handle without reloading (for startup prebind).
+    #[inline]
+    pub(crate) fn peek_pso_handle(&self) -> Option<Arc<evict::PsoHandle>> {
+        self.resident.get(crate::frame::current())
+    }
+
+    /// Acquires the resident PSO handle, reloading from disk blob if it was
+    /// evicted by the Clock sweep.
+    #[inline]
+    pub(crate) fn acquire_pso(&self, frame: u64) -> Option<Arc<evict::PsoHandle>> {
+        if let Some(handle) = self.resident.get(frame) {
+            return Some(handle);
+        }
+        self.reload_pso(frame)
+    }
+
+    /// The pipeline a dispatch/draw under `token` runs: the raw form while the
+    /// frame is raw, else the resident handle (reloaded if evicted).
+    #[inline]
+    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token, frame: u64) -> Option<BoundPso<'_>> {
+        if let Some(raw) = self.raw.as_ref().and_then(|raw| raw.bound(token)) {
+            return Some(BoundPso::Raw(raw));
+        }
+        self.acquire_pso(frame).map(BoundPso::Resident)
+    }
+
+    #[cold]
+    fn reload_pso(&self, frame: u64) -> Option<Arc<evict::PsoHandle>> {
+        let reloader = self.reloader.as_deref()?;
+        let host = tracing::pipeline_host()?;
+        let mut dxils: Vec<Option<Arc<[u8]>>> = self
+            .stages
+            .iter()
+            .map(|s| s.shader.dxil_bytes_for(s.quad, s.fallback, s.lean))
+            .collect();
+        if dxils.iter().any(Option::is_none) {
+            return None;
+        }
+        if self.mesh && dxils.len() == 2 {
+            let ms = &self.stages[0];
+            let ps = &self.stages[1];
+            if !ms.translated().replaced
+                && !ms.shader.container.is_empty()
+                && let Ok(Some(mut linked)) = larp_shader::emit::link_mesh(
+                    &ms.shader.container,
+                    dxils[0].as_deref()?,
+                    dxils[1].as_deref()?,
+                    ms.lean,
+                )
+            {
+                let bytes = std::mem::take(&mut linked.dxil);
+                if linked == ms.translated().host {
+                    dxils[0] = Some(Arc::from(bytes));
+                    if !ps.translated().replaced
+                        && !ps.shader.container.is_empty()
+                        && let Ok(mut compact) = larp_shader::emit::link_pixel(
+                            &ps.shader.container,
+                            ps.quad,
+                            ps.lean,
+                        )
+                    {
+                        let bytes = std::mem::take(&mut compact.dxil);
+                        if compact == ps.translated().host {
+                            dxils[1] = Some(Arc::from(bytes));
+                        }
+                    }
+                }
+            }
+        }
+        let code = |i: usize| {
+            dxils.get(i).and_then(|o| o.as_deref()).map_or(
+                D3D12_SHADER_BYTECODE::default(),
+                |bytes| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: bytes.as_ptr().cast(),
+                    BytecodeLength: bytes.len(),
+                },
+            )
+        };
+        let g = &reloader.graphics;
+        let pso = if self.mesh {
+            mesh_pipeline(
+                &host.device,
+                &self.root,
+                code(0),
+                code(1),
+                g,
+                reloader.sample_mask,
+                reloader.depth_bounds,
+                &reloader.blob_name,
+            )
+            .ok()?
+        } else {
+            let rect_gs = if reloader.use_rect_gs {
+                let vs = dxils[0].as_deref()?;
+                larp_shader::emit::rect_list_gs(vs, dxils.get(1).and_then(|o| o.as_deref())).ok()
+            } else {
+                None
+            };
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                // SAFETY: a borrowed pointer the description never releases.
+                pRootSignature: unsafe { std::mem::transmute_copy(&self.root) },
+                VS: code(0),
+                PS: code(1),
+                GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+                    D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: gs.as_ptr().cast(),
+                        BytecodeLength: gs.len(),
+                    }
+                }),
+                BlendState: host_blend(&g.blend, &g.targets),
+                SampleMask: reloader.sample_mask,
+                RasterizerState: g.rasterizer,
+                DepthStencilState: g.depth,
+                InputLayout: if reloader.zero_gs_rect {
+                    D3D12_INPUT_LAYOUT_DESC::default()
+                } else {
+                    D3D12_INPUT_LAYOUT_DESC {
+                        pInputElementDescs: g.inputs.as_ptr(),
+                        NumElements: g.inputs.len() as u32,
+                    }
+                },
+                IBStripCutValue: g.strip_cut,
+                PrimitiveTopologyType: match g.topology.0 {
+                    RECTANGLES | QUADS => D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    _ => g.topology,
+                },
+                NumRenderTargets: g.targets.NumRenderTargets,
+                RTVFormats: g.targets.RTFormats,
+                DSVFormat: g.depth_format,
+                SampleDesc: g.samples,
+                ..Default::default()
+            };
+            if reloader.depth_bounds {
+                graphics_depth_bounds_pipeline(&host.device, &self.root, &desc, g.depth1(), &reloader.blob_name).ok()?
+            } else {
+                super::blobs::pipeline(&reloader.blob_name, "graphics", |attempt| unsafe {
+                    let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
+                    attempt.create(PipelineDesc::Graphics(&host.device, &desc))
+                })
+                .ok()?
+            }
+        };
+        let unk = pso.cast::<windows::core::IUnknown>().ok();
+        let (handle, inserted) = self.resident.install(evict::PsoHandle::new(pso, unk), frame);
+        if inserted {
+            evict::register(&self.resident);
+            evict::note_reloaded();
+            tracing::debug!(name = %self.name, pso_id = self.pso_id, "pipelines: reloaded evicted graphics PSO");
+        }
+        Some(handle)
     }
 
     pub(crate) fn raw_program(&self) -> Option<u64> {
@@ -1656,10 +1854,11 @@ impl HostPipeline {
     /// translation with nothing promoted.
     pub(super) fn build(
         shaders: &[Arc<Shader>],
-        g: Option<&GraphicsState>,
+        g: Option<&Arc<GraphicsState>>,
         quad: bool,
         fallback: bool,
         lean: LeanStages,
+        evictable: bool,
     ) -> Option<HostPipeline> {
         let _zone = larp_tracy::zone!("host pipeline", "{shaders:?}");
         // For the report when the host device is removed: what this thread
@@ -2247,10 +2446,10 @@ impl HostPipeline {
                     SAID.call_once(|| {
                         tracing::warn!(?shaders, root_dwords, ?next, "host root signature: retrying over-budget layout");
                     });
-                    return Self::build(shaders, g, quad, fallback, next);
+                    return Self::build(shaders, g, quad, fallback, next, evictable);
                 }
                 if pair && can_fallback {
-                    return Self::build(shaders, g, quad, true, LeanStages::None);
+                    return Self::build(shaders, g, quad, true, LeanStages::None, evictable);
                 }
             }
             return refuse("root signature still exceeds 64 DWORDs", shaders);
@@ -2263,7 +2462,7 @@ impl HostPipeline {
                     ?shaders,
                     "host root signature: refused with a shader replacement, retrying with the translation"
                 );
-                return Self::build(shaders, g, quad, true, LeanStages::None);
+                return Self::build(shaders, g, quad, true, LeanStages::None, evictable);
             }
             Err(e) if retry_lean(can_reduce, &e) => {
                 tracing::warn!(
@@ -2274,7 +2473,7 @@ impl HostPipeline {
                     samplers = samplers.len(),
                     "host root signature: retrying invalid layout without promotions"
                 );
-                return Self::build(shaders, g, quad, fallback, LeanStages::All);
+                return Self::build(shaders, g, quad, fallback, LeanStages::All, evictable);
             }
             Err(e) => {
                 tracing::warn!(
@@ -2298,10 +2497,10 @@ impl HostPipeline {
             host.log_messages();
             if can_fallback {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: retrying without shader replacements");
-                Self::build(shaders, g, quad, true, LeanStages::None)
+                Self::build(shaders, g, quad, true, LeanStages::None, evictable)
             } else if retry_lean(can_reduce, &error) {
                 tracing::warn!(%error, ?shaders, kind, root_dwords, quad, "host pipeline: retrying without promotions");
-                Self::build(shaders, g, quad, fallback, LeanStages::All)
+                Self::build(shaders, g, quad, fallback, LeanStages::All, evictable)
             } else {
                 tracing::warn!(%error, ?shaders, kind, "host pipeline: refused");
                 None
@@ -2373,13 +2572,15 @@ impl HostPipeline {
             });
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let resident = evict::ResidentPso::pinned(evict::PsoHandle::new(pso, pso_unk));
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: true,
                 mesh: false,
-                pso,
+                pso_id: next_pso_id(),
+                resident,
+                reloader: None,
                 root,
-                pso_unk,
                 root_unk,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
@@ -2395,9 +2596,10 @@ impl HostPipeline {
                 group_base,
             });
         }
-        let Some(g) = g else {
+        let Some(g_arc) = g else {
             return refuse("graphics state not kept (plain description)", shaders);
         };
+        let g = g_arc.as_ref();
         let depth_bounds = if g.depth_bounds {
             if host.depth_bounds() {
                 true
@@ -2440,13 +2642,32 @@ impl HostPipeline {
             crate::host::name(&pso, || format!("{shaders:?}"));
             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+            let handle = evict::PsoHandle::new(pso, pso_unk);
+            let (resident, reloader) = if evictable && evict::enabled() {
+                let slot = evict::ResidentPso::evictable(handle, crate::frame::current());
+                evict::register(&slot);
+                (
+                    slot,
+                    Some(Box::new(evict::PsoReloader {
+                        graphics: Arc::clone(g_arc),
+                        blob_name: name.clone().into_boxed_str(),
+                        sample_mask,
+                        depth_bounds,
+                        zero_gs_rect: false,
+                        use_rect_gs: false,
+                    })),
+                )
+            } else {
+                (evict::ResidentPso::pinned(handle), None)
+            };
             return Some(HostPipeline {
                 bind_trace: BindTrace::new(name),
                 compute: false,
                 mesh: true,
-                pso,
+                pso_id: next_pso_id(),
+                resident,
+                reloader,
                 root,
-                pso_unk,
                 root_unk,
                 stages: bound,
                 name: format!("{shaders:?}").into(),
@@ -2588,13 +2809,33 @@ impl HostPipeline {
         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
         let root_unk = root.cast::<windows::core::IUnknown>().ok();
+        let handle = evict::PsoHandle::new(pso, pso_unk);
+        let use_rect_gs = rect_gs.is_some();
+        let (resident, reloader) = if evictable && evict::enabled() {
+            let slot = evict::ResidentPso::evictable(handle, crate::frame::current());
+            evict::register(&slot);
+            (
+                slot,
+                Some(Box::new(evict::PsoReloader {
+                    graphics: Arc::clone(g_arc),
+                    blob_name: blob.clone().into_boxed_str(),
+                    sample_mask,
+                    depth_bounds,
+                    zero_gs_rect,
+                    use_rect_gs,
+                })),
+            )
+        } else {
+            (evict::ResidentPso::pinned(handle), None)
+        };
         Some(HostPipeline {
             bind_trace: BindTrace::new(blob),
             compute: false,
             mesh: false,
-            pso,
+            pso_id: next_pso_id(),
+            resident,
+            reloader,
             root,
-            pso_unk,
             root_unk,
             stages: bound,
             name: format!("{shaders:?}").into(),

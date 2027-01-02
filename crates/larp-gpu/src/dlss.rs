@@ -749,6 +749,11 @@ pub fn rr_at_start() -> bool {
     rr_available() && asked_upscaler() == DLSS
 }
 
+/// Whether startup would use DLSS (available and selected, distinct from FSR/XeSS/OWN).
+pub fn dlss_selected() -> bool {
+    NGX.get().is_some() && NOT_USED.get().is_none() && asked_upscaler() == DLSS
+}
+
 /// NGX's calls are not thread-safe: every one goes under this.
 static LOCK: Mutex<()> = Mutex::new(());
 

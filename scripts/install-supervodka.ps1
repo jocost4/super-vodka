@@ -39,7 +39,7 @@ function Write-Banner {
     Write-Host ''
     Write-Host '=========================================================' -ForegroundColor Cyan
     Write-Host '   SuperVodka - Instalador Facil (NVIDIA RTX & AMD)      ' -ForegroundColor Cyan
-    Write-Host '   Fork otimizado do VODKA v0.9.2 (GPL-3.0-or-later)     ' -ForegroundColor DarkCyan
+    Write-Host '   SuperVodka v0.9.3 (base VODKA v0.9.2, GPL-3.0-or-later)' -ForegroundColor DarkCyan
     Write-Host '=========================================================' -ForegroundColor Cyan
     Write-Host ''
 }
@@ -424,10 +424,29 @@ if ($FrameGen -eq 'xess') {
     $lines.Add('set "LARP_XESS_FG=2"')
 }
 
-# Flags verificadas do SuperVodka
+# Flags verificadas do SuperVodka v0.9.3
 $lines.Add('set "LARP_ALIAS_SHARE=1"')
 $lines.Add('set "LARP_AUDIO_MMCSS=1"')
+$lines.Add('set "LARP_DSTORAGE_STORE_ZLIB=1"')
 $lines.Add('set "LARP_DSTORAGE_ZLIB_CAP_MB=24576"')
+$lines.Add('set "LARP_INFLATE_CACHE_MB=512"')
+$lines.Add('set "LARP_LAZY_PIPELINES=1"')
+$lines.Add('set "LARP_LAZY_DRAWN_REPLAY=1"')
+$lines.Add('set "LARP_PSO_REPLAY_CAP=6000"')
+$lines.Add('set "LARP_PSO_EVICT_MAX=4500"')
+$lines.Add('set "LARP_PIPELINE_WAIT_MS=5"')
+$lines.Add('set "LARP_XMA_CACHE=1"')
+$lines.Add('set "LARP_XMA_CACHE_MB=128"')
+$lines.Add('set "LARP_XMA_DISK_CACHE_MB=512"')
+$lines.Add('set "LARP_OPT_RELEASE_HELD=1"')
+$lines.Add('set "LARP_OPT_VIEW_MIRROR=1"')
+if ([Environment]::ProcessorCount -le 12) {
+    $lines.Add('set "LARP_THIN_THREADS=4"')
+    $lines.Add('set "LARP_THIN_BACKGROUND_MAX=2"')
+    $lines.Add('set "LARP_THIN_ADAPTIVE_SHED=1"')
+}
+$lines.Add('set "LARP_CBV_SCRATCH_REUSE=1"')
+$lines.Add('set "LARP_ANISO_16=1"')
 $lines.Add('set "LARP_IN_WORLD_PIPELINE_WORKERS=2"')
 $lines.Add('set "LARP_MEMORY_AHEAD=1"')
 $lines.Add('set "LARP_COPY_SLAB_BUDGET=1"')
@@ -441,6 +460,8 @@ $lines.Add('set "LARP_SAFECOPY_COMPACT=1"')
 $lines.Add('set "LARP_THIN_SPIN_US=50"')
 $lines.Add('set "LARP_SUBRENDER_TARGETED_WAKE=1"')
 $lines.Add('set "LARP_SUBRENDER_LATE_PRODUCER=1"')
+$lines.Add('set "LARP_STREAM_SPEED_RULE=soft"')
+$lines.Add('set "LARP_ADAPTIVE_MIP_LIMITS=1"')
 $lines.Add('set "LARP_LOG=info"')
 $lines.Add('')
 $lines.Add('cd /d "%ROOT%"')

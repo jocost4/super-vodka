@@ -35,7 +35,11 @@ struct KeyHasher(u64);
 impl std::hash::Hasher for KeyHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.0
+        let mut h = self.0;
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h
     }
 
     #[inline]
@@ -116,7 +120,7 @@ const SPARE_COUNT: usize = 64;
 /// evicts about what it takes in, so the outputs then come from memory that is
 /// already resident instead of faulting in a fresh allocation page by page.
 struct Spares {
-    idle: Vec<Vec<u8>>,
+    idle: VecDeque<Vec<u8>>,
     bytes: usize,
 }
 
@@ -142,7 +146,7 @@ static WORKER_SPARES: Mutex<Vec<Weak<Mutex<Spares>>>> = Mutex::new(Vec::new());
 
 impl Spares {
     const fn new() -> Self {
-        Self { idle: Vec::new(), bytes: 0 }
+        Self { idle: VecDeque::new(), bytes: 0 }
     }
 
     /// The smallest buffer that holds `size`, if it wastes no more than an
@@ -152,7 +156,7 @@ impl Spares {
         let (i, _) = self.idle.iter().enumerate()
             .filter(|(_, data)| (size..=size + size / 8).contains(&data.capacity()))
             .min_by_key(|(_, data)| data.capacity())?;
-        let data = self.idle.remove(i);
+        let data = self.idle.remove(i)?;
         self.bytes -= data.capacity();
         Some(data)
     }
@@ -165,11 +169,15 @@ impl Spares {
             return;
         }
         while self.bytes + capacity > SPARE_BYTES || self.idle.len() == SPARE_COUNT {
-            self.bytes -= self.idle.remove(0).capacity();
+            if let Some(old) = self.idle.pop_front() {
+                self.bytes -= old.capacity();
+            } else {
+                break;
+            }
         }
         data.clear();
         self.bytes += capacity;
-        self.idle.push(data);
+        self.idle.push_back(data);
     }
 }
 
@@ -1082,7 +1090,7 @@ pub(super) mod tests {
             let (stream, code) = zlib_rs::compress_slice(&mut packed, &expected, Default::default());
             assert_eq!(code, zlib_rs::ReturnCode::Ok);
             // One entry a shard: each insert into a used shard evicts one.
-            let spare = SPARES.with(|spares| lock_spares(spares).idle.first().map(|data| data.as_ptr()));
+            let spare = SPARES.with(|spares| lock_spares(spares).idle.front().map(|data| data.as_ptr()));
             let data = decode(stream, size, size);
             assert_eq!(*data, expected);
             assert_eq!(data.capacity(), size);
@@ -1661,5 +1669,43 @@ pub(super) mod tests {
         }
         assert_ne!(original, other);
         assert_ne!(original, key(2));
+    }
+
+    #[test]
+    fn key_hasher_avalanches_top_h2_bits_and_spares_evicts_fifo() {
+        use std::collections::HashSet;
+        use std::hash::{Hash, Hasher};
+
+        let mut h2_tags = HashSet::new();
+        for shift in 0u32..16 {
+            let k = Key {
+                source: Source::File {
+                    generation: 1,
+                    offset: 1u64 << shift,
+                    bytes: 4096,
+                },
+                size: 16384,
+            };
+            let mut h = KeyHasher::default();
+            k.hash(&mut h);
+            h2_tags.insert(h.finish() >> 57);
+        }
+        assert!(
+            h2_tags.len() >= 12,
+            "expected well-spread top-7-bit H2 tags, got {}",
+            h2_tags.len()
+        );
+
+        let mut spares = Spares::new();
+        for _ in 0..SPARE_COUNT {
+            spares.put(Vec::with_capacity(8192));
+        }
+        let newest = Vec::with_capacity(8193);
+        let newest_ptr = newest.as_ptr();
+        let oldest_ptr = spares.idle.front().unwrap().as_ptr();
+        spares.put(newest);
+        assert_eq!(spares.idle.len(), SPARE_COUNT);
+        assert_ne!(spares.idle.front().unwrap().as_ptr(), oldest_ptr);
+        assert_eq!(spares.idle.back().unwrap().as_ptr(), newest_ptr);
     }
 }

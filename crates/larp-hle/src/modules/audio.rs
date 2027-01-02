@@ -436,6 +436,13 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 
 use larp_formats::xma;
 
+mod pcm_cache;
+
+/// Configures the optional on-disk XMA -> PCM cache directory.
+pub fn use_pcm_cache(dir: std::path::PathBuf) {
+    pcm_cache::use_dir(dir);
+}
+
 const ENABLE_XMA: u32 = 5;
 const ENABLE_XMAS: u32 = 6;
 const DISABLE_XMA: u32 = 7;
@@ -522,8 +529,24 @@ fn give_buffers(pool: &Mutex<Vec<VoiceBuffers>>, buffers: VoiceBuffers) {
     }
 }
 
+struct CachedPlayback {
+    wave: pcm_cache::CachedWave,
+    cursor: usize,
+    slot: u32,
+}
+
+struct PcmRecorder {
+    key: pcm_cache::PcmKey,
+    slot: u32,
+    samples: Vec<i16>,
+    frames: u32,
+    finished: bool,
+}
+
 struct Voice {
     decoder: Option<xma::Decoder>,
+    playback: Option<CachedPlayback>,
+    recording: Option<PcmRecorder>,
     pcm: VecDeque<i16>,
     /// Decoded samples and encoded bytes of one frame.
     frame: Vec<i16>,
@@ -545,6 +568,8 @@ impl Voice {
         encoded.clear();
         Self {
             decoder: None,
+            playback: None,
+            recording: None,
             pcm,
             frame,
             encoded,
@@ -860,9 +885,10 @@ impl Xma {
         };
         #[cfg(feature = "diagnostics")]
         count::DISABLES.fetch_add(1, Ordering::Relaxed);
-        let Some(voice) = voice else {
+        let Some(mut voice) = voice else {
             return;
         };
+        commit_finished_recording(&mut voice);
         let t = &voice.trace;
         // TEMPORARY (phone audio): a voice that decoded bad frames or wrote nothing but zeros.
         {
@@ -1151,6 +1177,13 @@ fn input_ready(context: Context, voice: &mut Voice, tuning: &Tuning, valid: u32)
         if voice.ended && !tuning.refill {
             return false;
         }
+        if voice
+            .playback
+            .as_ref()
+            .is_some_and(|pb| pb.cursor >= pb.wave.samples.len())
+        {
+            voice.playback = None;
+        }
         if voice.dry_since.take().is_some() || voice.ended {
             voice.ended = false;
             voice.trace.ended_ms = None;
@@ -1174,16 +1207,72 @@ fn input_ready(context: Context, voice: &mut Voice, tuning: &Tuning, valid: u32)
         }
         voice.dry_since = None;
     }
-    if let Some(decoder) = &mut voice.decoder {
+    if let Some(pb) = voice.playback.take() {
+        voice.pcm.extend(pb.wave.flush_tail.iter().copied());
+    } else if let Some(decoder) = &mut voice.decoder {
         voice.frame.clear();
         decoder.flush(&mut voice.frame);
         voice.pcm.extend(&voice.frame);
+        if let Some(rec) = voice.recording.take()
+            && !rec.samples.is_empty()
+            && voice.trace.bad_frames == 0
+        {
+            pcm_cache::put(
+                rec.key,
+                pcm_cache::CachedWave {
+                    samples: Arc::from(rec.samples),
+                    flush_tail: Arc::from(voice.frame.as_slice()),
+                    frames: rec.frames,
+                },
+            );
+        }
+    } else {
+        voice.recording = None;
     }
     voice.ended = true;
     voice.frame_cursor = xma::PacketCursor::default();
     voice.trace.ended_ms = Some(voice.trace.since.elapsed().as_millis());
     mark_input_invalid(context);
     false
+}
+
+fn commit_finished_recording(voice: &mut Voice) {
+    let Some(rec) = voice.recording.take() else {
+        return;
+    };
+    if !rec.finished || rec.samples.is_empty() || voice.trace.bad_frames != 0 {
+        return;
+    }
+    voice.frame.clear();
+    if let Some(decoder) = &mut voice.decoder {
+        decoder.flush(&mut voice.frame);
+    }
+    pcm_cache::put(
+        rec.key,
+        pcm_cache::CachedWave {
+            samples: Arc::from(rec.samples),
+            flush_tail: Arc::from(voice.frame.as_slice()),
+            frames: rec.frames,
+        },
+    );
+}
+
+fn serve_cached_chunk(context: Context, voice: &mut Voice, current: u32, channels: usize) {
+    let Some(pb) = voice.playback.as_mut() else {
+        return;
+    };
+    let end = (pb.cursor + xma::FRAME_SAMPLES * channels).min(pb.wave.samples.len());
+    let chunk = &pb.wave.samples[pb.cursor..end];
+    pb.cursor = end;
+    let done = pb.cursor >= pb.wave.samples.len();
+    voice.trace.frames += 1;
+    let skip = (voice.skip * channels).min(chunk.len());
+    voice.skip -= skip / channels;
+    voice.pcm.extend(chunk[skip..].iter().copied());
+    if done {
+        context.set_field(0, 20 + current, 1, 0);
+        context.set_field(2, 0, 26, 0);
+    }
 }
 
 /// Decodes the next frame into the voice's PCM queue.
@@ -1200,11 +1289,28 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         context.set_field(4, 31, 1, current);
         context.set_field(2, 0, 26, 0);
     }
+    let loops = context.field(0, 12, 8);
+    if let Some(pb) = voice.playback.as_ref() {
+        if current == pb.slot && loops == 0 && pb.cursor < pb.wave.samples.len() {
+            serve_cached_chunk(context, voice, current, channels);
+            return true;
+        }
+        voice.playback = None;
+    }
     let (address, packets) = match current {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
     let mut at = context.field(2, 0, 26) as usize;
+    let try_cache = pcm_cache::enabled()
+        && voice.decoder.is_none()
+        && voice.trace.frames == 0
+        && voice.recording.is_none()
+        && valid == (1 << current)
+        && loops == 0
+        && (1..=pcm_cache::MAX_CACHED_PACKETS).contains(&packets);
+    let sample_rate = context.sample_rate();
+    let mut cache_hit = false;
     let frame = {
         // SAFETY: current was selected from the valid inputs above. The
         // decoder releases it only after copying the frame to private scratch.
@@ -1215,21 +1321,53 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
                 at = 32 + xma::packet(data, 0).map_or(0, |p| p.first_frame_bit as usize);
                 voice.frame_cursor = xma::PacketCursor::default();
             }
+            if try_cache {
+                let key = pcm_cache::PcmKey::of(data, at as u32, sample_rate, channels);
+                if let Some(wave) = pcm_cache::try_get(&key) {
+                    voice.playback = Some(CachedPlayback {
+                        wave,
+                        cursor: 0,
+                        slot: current,
+                    });
+                    cache_hit = true;
+                    return None;
+                }
+                voice.recording = Some(PcmRecorder {
+                    key,
+                    slot: current,
+                    samples: Vec::new(),
+                    frames: 0,
+                    finished: false,
+                });
+            }
             xma::read_frame_into_with_cursor(data, at, &mut voice.encoded, &mut voice.frame_cursor)
         })
     };
+    if cache_hit {
+        serve_cached_chunk(context, voice, current, channels);
+        return true;
+    }
     let Some(frame) = frame else {
         // This input is used up. A refill of the same slot starts from its first packet.
+        if let Some(rec) = voice.recording.as_mut()
+            && !rec.samples.is_empty()
+            && loops == 0
+            && current == rec.slot
+        {
+            rec.finished = true;
+        }
         voice.frame_cursor = xma::PacketCursor::default();
         context.set_field(0, 20 + current, 1, 0);
         context.set_field(2, 0, 26, 0);
         return true;
     };
-    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, context.sample_rate()));
+    let decoder = voice.decoder.get_or_insert_with(|| xma::Decoder::new(channels, sample_rate));
     let pcm = &mut voice.frame;
     pcm.clear();
     voice.trace.frames += 1;
+    let mut decode_errored = false;
     if let Err(e) = decoder.decode(&voice.encoded, frame.bits, pcm) {
+        decode_errored = true;
         voice.trace.bad_frames += 1;
         if voice.trace.bad_frames <= 2 {
             tracing::debug!(
@@ -1241,8 +1379,17 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
             );
         }
     }
+    if let Some(rec) = voice.recording.as_mut() {
+        let too_big = (rec.samples.len().saturating_add(pcm.len())) * size_of::<i16>()
+            > pcm_cache::MAX_ENTRY_BYTES;
+        if current != rec.slot || loops > 0 || decode_errored || too_big {
+            voice.recording = None;
+        } else {
+            rec.samples.extend_from_slice(pcm);
+            rec.frames += 1;
+        }
+    }
     let mut next = frame.next.unwrap_or(0);
-    let loops = context.field(0, 12, 8);
     let loop_end = context.field(4, 0, 26) as usize;
     let ends_loop = loop_end != 0
         && (frame.start == loop_end
@@ -1266,6 +1413,12 @@ fn decode(context: Context, voice: &mut Voice, tuning: &Tuning) -> bool {
         voice.frame_cursor = xma::PacketCursor::default();
     }
     if next == 0 {
+        if let Some(rec) = voice.recording.as_mut()
+            && loops == 0
+            && current == rec.slot
+        {
+            rec.finished = true;
+        }
         context.set_field(0, 20 + current, 1, 0);
     }
     context.set_field(2, 0, 26, next as u32);
@@ -1943,5 +2096,91 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
+    fn cached_playback_matches_cold_decode_with_skip_and_flush() {
+        let channels = 2usize;
+        let skip_samples = 128usize;
+        let frame_samples = xma::FRAME_SAMPLES * channels;
+        let raw_samples: Vec<i16> = (0..(frame_samples * 2 + 64))
+            .map(|i| ((i as i32 * 37) % 1000 - 500) as i16)
+            .collect();
+        let flush_tail: Vec<i16> = (0..(xma::FRAME_SAMPLES / 2 * channels))
+            .map(|i| (i as i16).wrapping_mul(3))
+            .collect();
+
+        // Simulate cold decode output: apply skip identically frame by frame, then flush.
+        let mut expected = Vec::<i16>::new();
+        let mut cold_skip = skip_samples;
+        for chunk in raw_samples.chunks(frame_samples) {
+            let s = (cold_skip * channels).min(chunk.len());
+            cold_skip -= s / channels;
+            expected.extend_from_slice(&chunk[s..]);
+        }
+        expected.extend_from_slice(&flush_tail);
+
+        // Drive CachedPlayback through serve_cached_chunk + input_ready flush.
+        let mut words = [0u32; 16];
+        let context = Context(words.as_mut_ptr());
+        context.set_field(0, 20, 1, 1); // valid slot 0
+        let tuning = Tuning {
+            priority: false,
+            lead_ms: 60,
+            hold: Duration::ZERO,
+            refill: false,
+        };
+        let mut voice = Voice::new(new_buffers(60), skip_samples);
+        voice.playback = Some(CachedPlayback {
+            wave: pcm_cache::CachedWave {
+                samples: Arc::from(raw_samples),
+                flush_tail: Arc::from(flush_tail),
+                frames: 3,
+            },
+            cursor: 0,
+            slot: 0,
+        });
+        while context.field(0, 20, 1) != 0 {
+            serve_cached_chunk(context, &mut voice, 0, channels);
+        }
+        assert!(!input_ready(context, &mut voice, &tuning, 0));
+        assert!(voice.playback.is_none());
+        let actual: Vec<i16> = voice.pcm.iter().copied().collect();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn disable_commits_only_finished_recordings() {
+        let key_done = pcm_cache::PcmKey::of(b"unit-test-finished-recording-yes", 32, 48_000, 1);
+        let key_cut = pcm_cache::PcmKey::of(b"unit-test-finished-recording-no", 32, 48_000, 1);
+
+        let mut finished_voice = Voice::new(new_buffers(60), 0);
+        finished_voice.decoder = Some(xma::Decoder::new(1, 48_000));
+        finished_voice.recording = Some(PcmRecorder {
+            key: key_done,
+            slot: 0,
+            samples: vec![12, -34, 56],
+            frames: 1,
+            finished: true,
+        });
+        commit_finished_recording(&mut finished_voice);
+        assert!(finished_voice.recording.is_none());
+        let cached = pcm_cache::try_get(&key_done).expect("finished recording must be cached");
+        assert_eq!(cached.samples.as_ref(), &[12, -34, 56]);
+        assert_eq!(cached.flush_tail.len(), xma::FRAME_SAMPLES / 2);
+        assert_eq!(cached.frames, 1);
+
+        let mut cut_voice = Voice::new(new_buffers(60), 0);
+        cut_voice.decoder = Some(xma::Decoder::new(1, 48_000));
+        cut_voice.recording = Some(PcmRecorder {
+            key: key_cut,
+            slot: 0,
+            samples: vec![99, -99],
+            frames: 1,
+            finished: false,
+        });
+        commit_finished_recording(&mut cut_voice);
+        assert!(cut_voice.recording.is_none());
+        assert!(pcm_cache::try_get(&key_cut).is_none());
     }
 }

@@ -1,4 +1,4 @@
-# SuperVodka
+# SuperVodka v0.9.3
 
 **Fork otimizado do [VODKA v0.9.2](https://vodka.build/) (`larp`) para Windows x64 — compatível com NVIDIA RTX e AMD Radeon (RDNA 2/3/4).**
 
@@ -67,6 +67,15 @@ O motor detecta automaticamente `Vendor::Nvidia` ou `Vendor::Amd` (`Rdna2` / `Rd
 ---
 
 ## Novidades e otimizações do SuperVodka
+
+### Novidades da v0.9.3
+
+- **`LARP_HAIR_SHARP`:** cabelo nítido em 1 px sob DLSS (redireciona `1024.0f → 512.0f` em `VS_HairStrandGeometry` dobrando a cobertura IGN em `PS_HairStrandVBuffer`) + bypass limpo do `TiledHairBlur` pós-upscale (`title+0x7a061f`).
+- **`LARP_STREAM_MIP_REACH`:** alcance de streaming de texturas acompanhando o `upscaler_lod_bias` via $r^2 = \mathrm{clamp}(W_{\text{render}}/W_{\text{display}}, 0.5, 1.0)^2$ sem funções transcendentais (com recuo automático sob pressão de VRAM).
+- **`LARP_GI_SEED_65K`:** amplia o wrap do RNG dos probes de iluminação global de `32` para `65.536` frames (`title+0x22a4a0`), eliminando flicker/pulso em interiores e estantes.
+- **`LARP_XMA_CACHE`:** cache XMA → PCM em RAM (Clock O(1), `RwLock::try_read()`) + disco assíncrono com integridade BLAKE3 (`LXPCM001`), incluindo gravação imediata em `Xma::disable`.
+- **`LARP_PSO_EVICT_MAX`:** despejo Clock O(1) de PSOs gráficos/mesh frios com recarga transparente e telemetria `info` (`total_evicted`, `total_reloaded`).
+- **Otimizações de shaders e CPU:** melhorias em `sun_leaf_alpha.hlsli` e `trace_shadow_rays.hlsli` (`Load2` agrupado, deduplicação de índices, remoção de `sqrt`/`div` mortos), workers de background offload livres em todas as CPUs (`placement.rs`), e tuning `thin` para CPUs ≤ 12T (`LARP_THIN_THREADS=4`, `LARP_THIN_BACKGROUND_MAX=2`, `LARP_THIN_ADAPTIVE_SHED=1`).
 
 Além de toda a base do **VODKA v0.9.2** (`larp`), este fork inclui:
 

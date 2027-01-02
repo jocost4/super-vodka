@@ -53,12 +53,13 @@ uint sun_leaf_corner(ByteAddressBuffer geometry, uint shift, uint at)
     return (at & 2u) != 0u ? w >> 16u : w & 0xffffu;
 }
 
-float2 sun_leaf_uv(ByteAddressBuffer uvs, uint at, bool floats, float scale)
+float2 sun_leaf_uv(ByteAddressBuffer uvs, uint at, bool floats, float scale_inv)
 {
     if (floats)
         return asfloat(uvs.Load2(at));
     uint w = uvs.Load(at);
-    return scale * max(float2(int2(asint(w << 16u) >> 16, asint(w) >> 16)) / 32767.0f, -1.0f);
+    int2 s = max(int2(asint(w << 16u) >> 16, asint(w) >> 16), -32767);
+    return float2(s) * scale_inv;
 }
 
 // Whether the triangle takes the sun away. `whole`: the console's answer. `materials`: the place in the view heap of the buffer of records; `record`: the
@@ -66,7 +67,8 @@ float2 sun_leaf_uv(ByteAddressBuffer uvs, uint at, bool floats, float scale)
 bool sun_leaf_commits(bool whole, uint materials, uint record, SamplerState s)
 {
     ByteAddressBuffer material = sun_leaf_buffer(materials);
-    uint kind = material.Load(record);
+    uint2 mat01 = material.Load2(record);
+    uint kind = mat01.x;
     float cutoff = asfloat(material.Load(record + 84u));
     if ((kind & 0x3c000u) != 0u || !(cutoff > 0.0f))
         return whole;
@@ -82,10 +84,19 @@ bool sun_leaf_commits(bool whole, uint materials, uint record, SamplerState s)
     uint corners = geometry.Load(shift + min((sun_leaf_primitive << 2u) + triangles, 0x7fffffc0u));
     uint2 cluster = geometry.Load2(shift + 12u + ((corners >> 17u) & 0x7ff0u));
     uint list = triangles + (head.y << 2u) + ((((cluster.x << 2u) & 0x10000u) | (cluster.y & 0xffffu)) << 1u);
-    uint3 corner = uint3(sun_leaf_corner(geometry, shift, list + ((corners << 1u) & 254u)),
-                         sun_leaf_corner(geometry, shift, list + ((corners >> 6u) & 254u)),
-                         sun_leaf_corner(geometry, shift, list + ((corners >> 13u) & 254u)));
-    if ((material.Load(record + 4u) & 64u) != 0u)
+    uint at0 = list + ((corners << 1u) & 254u);
+    uint at1 = list + ((corners >> 6u) & 254u);
+    uint at2 = list + ((corners >> 13u) & 254u);
+    uint w0_off = min(at0 & 0x7ffffffcu, 0x7fffffc0u);
+    uint w1_off = min(at1 & 0x7ffffffcu, 0x7fffffc0u);
+    uint w2_off = min(at2 & 0x7ffffffcu, 0x7fffffc0u);
+    uint w0 = geometry.Load(shift + w0_off);
+    uint w1 = (w1_off == w0_off) ? w0 : geometry.Load(shift + w1_off);
+    uint w2 = (w2_off == w0_off) ? w0 : ((w2_off == w1_off) ? w1 : geometry.Load(shift + w2_off));
+    uint3 corner = uint3((at0 & 2u) != 0u ? w0 >> 16u : w0 & 0xffffu,
+                         (at1 & 2u) != 0u ? w1 >> 16u : w1 & 0xffffu,
+                         (at2 & 2u) != 0u ? w2 >> 16u : w2 & 0xffffu);
+    if ((mat01.y & 64u) != 0u)
         corner = corner.zyx;
 
     slot = sun_leaf_slot(streams.y);
@@ -95,10 +106,10 @@ bool sun_leaf_commits(bool whole, uint materials, uint record, SamplerState s)
     bool floats = (stream & 15u) == 2u;
     uint stride = (stream >> 3u) & 60u;
     uint first = shift + ((stream >> 7u) & 0x1fffffcu);
-    float scale = floats ? 0.0f : asfloat(uvs.Load(shift + 124u));
-    float2 uv = (1.0f - sun_leaf_bary.x - sun_leaf_bary.y) * sun_leaf_uv(uvs, corner.x * stride + first, floats, scale)
-              + sun_leaf_bary.x * sun_leaf_uv(uvs, corner.y * stride + first, floats, scale)
-              + sun_leaf_bary.y * sun_leaf_uv(uvs, corner.z * stride + first, floats, scale);
+    float scale_inv = floats ? 0.0f : (asfloat(uvs.Load(shift + 124u)) * (1.0f / 32767.0f));
+    float2 uv = (1.0f - sun_leaf_bary.x - sun_leaf_bary.y) * sun_leaf_uv(uvs, corner.x * stride + first, floats, scale_inv)
+              + sun_leaf_bary.x * sun_leaf_uv(uvs, corner.y * stride + first, floats, scale_inv)
+              + sun_leaf_bary.y * sun_leaf_uv(uvs, corner.z * stride + first, floats, scale_inv);
     float4 fit = asfloat(material.Load4(record + 68u));
     uint image = sun_leaf_slot(material.Load(record + 52u));
     return sun_leaf_texture(NonUniformResourceIndex(image)).SampleLevel(s, frac(uv * fit.xy + fit.zw), 0.0f).w >= cutoff;

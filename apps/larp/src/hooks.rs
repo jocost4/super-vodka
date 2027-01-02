@@ -59,6 +59,8 @@ const WATCHDOG_BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd
 
 mod watchdog_table;
 mod stream_speed;
+mod gi_seed;
+mod hair_sharp;
 
 /// #1889: the worker at +0x27efac enters the title's recursive lock. Its
 /// contended path at +0xa7c3ee loops immediately when +0x6180 cannot retain
@@ -2593,8 +2595,32 @@ mod reflection_tile_tests {
 /// range of entities streamed at all. The title drops the
 /// levels through its own jobs and sets its own views; a texture whose
 /// class has fewer levels is capped by the title after this, as before.
+fn parse_stream_mip_reach(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn stream_mip_reach_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_stream_mip_reach(std::env::var("LARP_STREAM_MIP_REACH").ok().as_deref());
+        tracing::info!(
+            on,
+            "stream band: mip-bias streaming reach scaling (LARP_STREAM_MIP_REACH)"
+        );
+        on
+    })
+}
+
 extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f32) -> u32 {
-    let x = d2 * scale;
+    let reach_inv = if stream_mip_reach_enabled() && larp_hle::cardmem::band_drop(3) == 0 {
+        larp_gpu::upscaler_stream_reach_inv()
+    } else {
+        1.0
+    };
+    let x = d2 * scale * reach_inv;
     // With none the title reads nothing (the pointer need not be one).
     let i = if n == 0 {
         0
@@ -2620,6 +2646,8 @@ extern "system" fn stream_band(d2: f32, thresholds: *const f32, n: u32, scale: f
 /// detail of the menu then takes effect. Call before the title runs.
 pub fn stream_band_choice(blake3_hex: &str, base: usize) {
     stream_speed::install(blake3_hex, base);
+    gi_seed::install(blake3_hex, base);
+    hair_sharp::install(blake3_hex, base);
     const WITHOUT: &str = "the texture detail option does nothing";
     let Some(f) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.stream_band) else {
         tracing::warn!("hook: none for this build (tex_stream_band_from_thresholds): {WITHOUT}");
@@ -4042,5 +4070,15 @@ mod letterbox_tests {
         code[at + 2..at + 4].copy_from_slice(&[0x57, 0xC2]);
         let found = letterbox_mismatch(|r, len| &code[r - start..r - start + len]);
         assert_eq!(found.map(|f| f.0), Some(LETTERBOX_SITE));
+    }
+
+    #[test]
+    fn stream_mip_reach_defaults_on_and_honors_off_words() {
+        for raw in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("yes")] {
+            assert!(super::parse_stream_mip_reach(raw), "expected enabled for {raw:?}");
+        }
+        for raw in [Some("0"), Some("off"), Some("OFF"), Some(" false "), Some("No")] {
+            assert!(!super::parse_stream_mip_reach(raw), "expected disabled for {raw:?}");
+        }
     }
 }

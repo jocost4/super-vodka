@@ -73,7 +73,7 @@ const RECORD_MAGIC: u32 = u32::from_le_bytes(*b"LDSR");
 const RECORD_HEAD: usize = 4 + 4 + KEY;
 /// Decoded bytes waiting for the writer.
 const QUEUE_BYTES: u64 = 256 << 20;
-const ZLIB_STORE_MIN_BYTES: u32 = 16 * 1024;
+const ZLIB_STORE_MIN_BYTES: u32 = 8 * 1024;
 const DEFAULT_CAP_GB: u64 = 16;
 const DEFAULT_ZLIB_CAP_MB: u64 = 4096;
 const LOW_RAM_LIMIT_BYTES: u64 = 16 << 30;
@@ -138,7 +138,11 @@ impl Hasher for KeyHasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.write_u64(u64::from_ne_bytes(chunk.try_into().unwrap()));
+        }
+        for &b in chunks.remainder() {
             self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         }
     }
@@ -1191,16 +1195,37 @@ fn append_batch_with(
     let mut over_cap = 0u64;
     let mut oversized = 0u64;
     let mut pending: Vec<&Entry> = Vec::with_capacity(batch.len());
+    let mut pending_fps: [u64; WRITE_BATCH_MAX] = [0; WRITE_BATCH_MAX];
+    let mut overflow_fps: Vec<u64> = Vec::new();
     for entry in batch {
-        if store.lookup(&entry.key).is_some()
-            || pending.iter().any(|earlier| earlier.key == entry.key)
-        {
+        let fp = entry.key.fingerprint();
+        let dup_in_pending = if pending.len() <= WRITE_BATCH_MAX {
+            pending_fps[..pending.len()]
+                .iter()
+                .enumerate()
+                .any(|(i, &h)| h == fp && pending[i].key == entry.key)
+        } else {
+            overflow_fps
+                .iter()
+                .enumerate()
+                .any(|(i, &h)| h == fp && pending[i].key == entry.key)
+        };
+        if store.lookup(&entry.key).is_some() || dup_in_pending {
             duplicates += 1;
         } else if u32::try_from(entry.path.len()).is_err()
             || u32::try_from(entry.bytes.data.len()).is_err()
         {
             oversized += 1;
         } else {
+            if pending.len() < WRITE_BATCH_MAX {
+                pending_fps[pending.len()] = fp;
+            } else if pending.len() == WRITE_BATCH_MAX {
+                overflow_fps.reserve(batch.len() - pending.len());
+                overflow_fps.extend_from_slice(&pending_fps);
+                overflow_fps.push(fp);
+            } else {
+                overflow_fps.push(fp);
+            }
             pending.push(entry);
         }
     }
@@ -1486,11 +1511,53 @@ fn take_batch(queue: &mut VecDeque<Entry>, batch: &mut Vec<Entry>) {
     batch.extend(queue.drain(..count));
 }
 
+/// Drops live writer thread into Windows background mode (Very Low I/O +
+/// Very Low memory page priority) so gameplay writes never stall the title
+/// or starve active reads. Falls back to `THREAD_PRIORITY_BELOW_NORMAL`.
+struct BackgroundModeGuard {
+    active: bool,
+}
+
+impl BackgroundModeGuard {
+    fn enter() -> Self {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN,
+            THREAD_PRIORITY_BELOW_NORMAL,
+        };
+        // SAFETY: only changes priority attributes of the current writer thread.
+        let active = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN as i32) } != 0;
+        if active {
+            tracing::info!("dstorage store: writer running in Windows background I/O & memory priority mode");
+        } else {
+            // SAFETY: fallback to below-normal CPU priority on the current thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+        Self { active }
+    }
+}
+
+impl Drop for BackgroundModeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            use windows_sys::Win32::System::Threading::{
+                GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END,
+            };
+            // SAFETY: balances THREAD_MODE_BACKGROUND_BEGIN on the same thread.
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END as i32);
+            }
+        }
+    }
+}
+
 /// The writer drains queued entries in batches, writes each group's data
 /// first, flushes its index records in one write, then publishes them
 /// one shard at a time. Stops cleanly after any write error so
 /// late-enqueued entries do not overwrite or spam logs.
 fn write(store: &Store, mut files: Files) {
+    let _bg = BackgroundModeGuard::enter();
     let mut write_buf = Vec::new();
     let mut index_buf = Vec::new();
     let mut batch = Vec::with_capacity(WRITE_BATCH_MAX);
@@ -1573,6 +1640,14 @@ impl Hash for Key {
 }
 
 impl Key {
+    #[inline]
+    fn fingerprint(&self) -> u64 {
+        let a = u64::from_le_bytes(self.0[..8].try_into().unwrap());
+        let b = u64::from_le_bytes(self.0[24..32].try_into().unwrap());
+        let c = u64::from_le_bytes(self.0[32..40].try_into().unwrap());
+        a ^ b ^ c
+    }
+
     fn plain_zlib(&self) -> bool {
         // The final format-1 word contains only ZLIB and the BCPack mask.
         u32::from_le_bytes(self.0[44..].try_into().unwrap()) == ZLIB as u32
@@ -3649,6 +3724,29 @@ mod tests {
             let wanted = Wanted { key: keys[idx], file: &file };
             assert_eq!(wanted.get_from(&trimmed).unwrap().bytes(), &[(idx & 0xff) as u8; 64]);
         }
+    }
+
+    #[test]
+    fn key_hasher_unrolled_is_deterministic_and_avalanches() {
+        let hash_bytes = |data: &[u8]| {
+            let mut h = KeyHasher::default();
+            h.write(data);
+            h.finish()
+        };
+        let mut buf = [0u8; 29];
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let h1 = hash_bytes(&buf);
+        let h2 = hash_bytes(&buf);
+        assert_eq!(h1, h2);
+        buf[28] ^= 1;
+        assert_ne!(h1, hash_bytes(&buf));
+        buf[28] ^= 1;
+        buf[0] ^= 1;
+        assert_ne!(h1, hash_bytes(&buf));
+        let guard = BackgroundModeGuard::enter();
+        drop(guard);
     }
 
 }
